@@ -25,6 +25,26 @@
 
 .brand-period { color: var(--accent); }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.account-button, .account-switch {
+  min-height: 44px;
+  padding-inline: 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--accent);
+  font-size: .875rem;
+  font-weight: 650;
+}
+
+.account-button:hover:not(:disabled), .account-switch:hover:not(:disabled) { background: #f3e8da; }
+.account-button:disabled, .account-switch:disabled { opacity: .65; }
+
 .brand-mark {
   display: grid;
   grid-template-columns: repeat(2, 8px);
@@ -399,6 +419,23 @@
 .detail-content { display: grid; gap: 9px; }
 .detail-amount { font: 400 2.5rem/1.2 Georgia, serif; letter-spacing: -.035em; }
 .detail-content time { color: var(--muted); font-size: .875rem; }
+.account-form { display: grid; gap: 11px; }
+.account-form label { display: grid; gap: 5px; font-size: .9375rem; font-weight: 650; }
+.account-form input {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fcf5e9;
+  color: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+}
+.account-form .field-error { margin: 0; }
+.account-form .account-switch { border-color: transparent; }
+.account-feedback { color: var(--muted); font-size: .875rem; line-height: 1.5; }
+.account-email { overflow-wrap: anywhere; }
 .delete-button {
   justify-self: start;
   min-height: 44px;

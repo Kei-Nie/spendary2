@@ -1,5 +1,11 @@
 # React + Vite
 
+To enable Spendary accounts, copy `.env.example` to `.env.local` and set the
+Supabase project URL and publishable key. GitHub Pages builds use the Actions
+repository variables `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`.
+If email confirmation is required,
+allow the app URL in Supabase Auth's redirect URL settings.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

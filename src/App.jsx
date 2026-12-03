@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import Account from './Account'
+import { insertExpense, migrateExpenses, readDay, removeExpense } from './expenses'
+import { expenseClient, supabase } from './supabase'
 import './App.css'
 
-const storageKey = 'spendary.expenses.v1'
 const categories = [
   { id: 'food', label: '餐饮', color: '#ce6346' },
   { id: 'travel', label: '交通', color: '#63856d' },
@@ -44,51 +46,93 @@ function formatMoney(cents) {
   return moneyFormat.format(cents / 100)
 }
 
-function readExpenses() {
-  const entries = JSON.parse(localStorage.getItem(storageKey) ?? '[]')
-  if (!Array.isArray(entries) || !entries.every((entry) => (
-    typeof entry?.id === 'string' &&
-    Number.isSafeInteger(entry.cents) && entry.cents > 0 &&
-    categoryFor(entry.category) &&
-    /^\d{4}-\d{2}-\d{2}$/.test(entry.date) && Number.isFinite(parseDate(entry.date).getTime())
-  ))) {
-    throw new Error('Invalid expense records')
-  }
-  return entries
-}
-
-function loadExpenses() {
-  try {
-    return readExpenses()
-  } catch {
-    return []
-  }
-}
-
 function App() {
+  const [ready, setReady] = useState(!supabase)
+  const [session, setSession] = useState(null)
+  const journal = useRef(null)
+  const accountButton = useRef(null)
+
+  useEffect(() => {
+    if (!supabase) return
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession)
+      setReady(true)
+    })
+    return () => subscription.unsubscribe()
+  }, [])
+
+  return (
+    <>
+      <header className="site-header">
+        <div className="header-content">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true"><i /><i /><i /><i /></span>
+            <span>Spendary<span className="brand-period">.</span></span>
+          </div>
+          <div className="header-actions">
+            <Account ready={ready} session={session} setSession={setSession} buttonRef={accountButton} />
+            <div className="add-action">
+              <button className="primary-button" type="button" disabled={!ready}
+                onClick={() => session ? journal.current.openAdd() : accountButton.current.click()}>
+                <span className="plus" aria-hidden="true">+</span> 添加消费
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+      <Journal key={session?.user.id ?? 'signed-out'} ref={journal} ready={ready} session={session} />
+    </>
+  )
+}
+
+function Journal({ ref, ready, session }) {
   const today = dateKey()
   const [selectedDate, setSelectedDate] = useState(today)
-  const [expenses, setExpenses] = useState(loadExpenses)
+  const [view, setView] = useState(null)
+  const [revision, setRevision] = useState(0)
   const [amount, setAmount] = useState('')
   const [category, setCategory] = useState('')
   const [detailId, setDetailId] = useState(null)
   const [announcement, setAnnouncement] = useState('')
   const [storageError, setStorageError] = useState('')
+  const [working, setWorking] = useState(false)
   const addDialog = useRef(null)
   const detailDialog = useRef(null)
   const amountInput = useRef(null)
   const mapTitle = useRef(null)
+  const request = useRef(null)
+  const retryMigration = useRef(false)
+  const owner = session?.user.id
+  const accessToken = session?.access_token
+  const client = useMemo(() => accessToken ? expenseClient(accessToken) : null, [accessToken])
 
   useEffect(() => {
-    function syncExpenses(event) {
-      if (event.key === storageKey || event.key === null) setExpenses(loadExpenses())
-    }
-    window.addEventListener('storage', syncExpenses)
-    return () => window.removeEventListener('storage', syncExpenses)
-  }, [])
+    if (!client) return
+    const controller = new AbortController()
+    request.current = controller
+    const shouldRetry = retryMigration.current
+    retryMigration.current = false
 
-  const detail = expenses.find((expense) => expense.id === detailId)
-  const dayExpenses = expenses.filter((expense) => expense.date === selectedDate)
+    async function load() {
+      const migrationNotice = await migrateExpenses(client, owner, controller.signal, shouldRetry)
+      if (controller.signal.aborted) return
+      try {
+        const records = await readDay(client, selectedDate, controller.signal)
+        if (!controller.signal.aborted) setView({ day: selectedDate, records, migrationNotice })
+      } catch {
+        if (!controller.signal.aborted) setView({
+          day: selectedDate, records: [], migrationNotice, loadError: '无法加载消费记录。',
+        })
+      }
+    }
+
+    void load()
+    return () => controller.abort()
+  }, [client, owner, selectedDate, revision])
+
+  const currentView = view?.day === selectedDate ? view : null
+  const dayExpenses = currentView?.records ?? []
+  const detail = dayExpenses.find((expense) => expense.id === detailId)
   const total = dayExpenses.reduce((sum, expense) => sum + expense.cents, 0)
   const counts = dayExpenses.reduce((result, expense) => {
     result[expense.category] = (result[expense.category] ?? 0) + 1
@@ -112,29 +156,31 @@ function App() {
     amountInput.current.focus()
   }
 
-  function updateExpenses(update) {
-    try {
-      const next = update(readExpenses())
-      localStorage.setItem(storageKey, JSON.stringify(next))
-      setExpenses(next)
-      return true
-    } catch {
-      setStorageError('无法保存更改，请检查浏览器的本地存储设置后重试。')
-      return false
-    }
-  }
+  useImperativeHandle(ref, () => ({ openAdd }))
 
-  function saveExpense(event) {
+  async function saveExpense(event) {
     event.preventDefault()
-    if (!cents || !categoryFor(category)) return
+    if (!client || working || !cents || !categoryFor(category)) return
 
     const date = dateKey()
-    const id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
-    if (!updateExpenses((previous) => [...previous, { id, cents, category, date }])) return
-
-    setSelectedDate(date)
-    setAnnouncement(`已添加${categoryFor(category).label}消费 ¥${formatMoney(cents)}。`)
-    addDialog.current.close()
+    setWorking(true)
+    setStorageError('')
+    try {
+      const expense = await insertExpense(client, date, cents, category)
+      if (!addDialog.current) return
+      request.current?.abort()
+      setView((current) => current?.day === date
+        ? { ...current, records: [...current.records, expense] }
+        : current)
+      setSelectedDate(date)
+      setRevision((current) => current + 1)
+      setAnnouncement(`已添加${categoryFor(category).label}消费 ¥${formatMoney(cents)}。`)
+      addDialog.current.close()
+    } catch {
+      setStorageError('无法保存消费，请稍后重试。')
+    } finally {
+      setWorking(false)
+    }
   }
 
   function openDetail(id) {
@@ -143,30 +189,39 @@ function App() {
     detailDialog.current.showModal()
   }
 
-  function deleteExpense() {
-    if (!detail || !updateExpenses((previous) => previous.filter(({ id }) => id !== detailId))) return
-    detailDialog.current.close()
-    setDetailId(null)
-    setAnnouncement(`已删除${categoryFor(detail.category).label}消费 ¥${formatMoney(detail.cents)}。`)
-    mapTitle.current.focus()
+  async function deleteExpense() {
+    if (!client || !detail || working) return
+    setWorking(true)
+    setStorageError('')
+    try {
+      await removeExpense(client, detail.id)
+      if (!detailDialog.current) return
+      request.current?.abort()
+      setView((current) => current && {
+        ...current, records: current.records.filter(({ id }) => id !== detail.id),
+      })
+      setRevision((current) => current + 1)
+      detailDialog.current.close()
+      setDetailId(null)
+      setAnnouncement(`已删除${categoryFor(detail.category).label}消费 ¥${formatMoney(detail.cents)}。`)
+      mapTitle.current.focus()
+    } catch {
+      setStorageError('无法删除消费，请稍后重试。')
+    } finally {
+      setWorking(false)
+    }
   }
+
+  const emptyMessage = !ready
+    ? '正在恢复登录状态…'
+    : !owner
+      ? '登录后查看你的消费地图。'
+      : !currentView
+        ? '正在加载消费记录…'
+        : currentView.loadError || (isToday ? '今天还没有消费记录' : '这一天没有消费记录')
 
   return (
     <>
-      <header className="site-header">
-        <div className="header-content">
-          <div className="brand">
-            <span className="brand-mark" aria-hidden="true"><i /><i /><i /><i /></span>
-            <span>Spendary<span className="brand-period">.</span></span>
-          </div>
-          <div className="add-action">
-            <button className="primary-button" onClick={openAdd}>
-              <span className="plus" aria-hidden="true">+</span> 添加消费
-            </button>
-          </div>
-        </div>
-      </header>
-
       <main className="journal">
         <section className="day-heading" aria-labelledby="page-title">
           <div>
@@ -222,8 +277,11 @@ function App() {
                 </ol>
               ) : (
                 <div className="empty-map">
-                  <p>{isToday ? '今天还没有消费记录' : '这一天没有消费记录'}</p>
-                  {isToday && <p>添加第一笔消费，开始绘制今天的地图。</p>}
+                  <p role="status">{emptyMessage}</p>
+                  {owner && currentView && !currentView.loadError && isToday &&
+                    <p>添加第一笔消费，开始绘制今天的地图。</p>}
+                  {currentView?.loadError &&
+                    <button className="account-switch" type="button" onClick={() => setRevision((current) => current + 1)}>重试</button>}
                 </div>
               )}
             </div>
@@ -246,30 +304,42 @@ function App() {
         </div>
 
         <footer className="site-footer">
-          消费记录保存在此浏览器中。
+          消费记录保存在你的账号中。
+          {currentView?.migrationNotice && (
+            <div>
+              <p className="field-error" role="status">{currentView.migrationNotice.message}</p>
+              {currentView.migrationNotice.retry &&
+                <button className="account-switch" type="button"
+                  onClick={() => {
+                    retryMigration.current = true
+                    setRevision((current) => current + 1)
+                  }}>重试迁移</button>}
+            </div>
+          )}
         </footer>
       </main>
 
       <div className="sr-only" role="status">{announcement}</div>
 
-      <dialog className="sheet" ref={addDialog} aria-labelledby="add-title">
+      <dialog className="sheet" ref={addDialog} aria-labelledby="add-title"
+        onCancel={(event) => { if (working) event.preventDefault() }}>
         <form className="sheet-content" onSubmit={saveExpense}>
           <div className="sheet-heading">
             <div>
               <h2 id="add-title">添加消费</h2>
               <p>{dateFormat.format(parseDate(today))}</p>
             </div>
-            <button className="close-button" type="button" aria-label="关闭添加面板" onClick={() => addDialog.current.close()}>×</button>
+            <button className="close-button" type="button" aria-label="关闭添加面板" disabled={working} onClick={() => addDialog.current.close()}>×</button>
           </div>
           <label className="amount-label" htmlFor="expense-amount">金额</label>
           <div className="amount-field">
             <span aria-hidden="true">¥</span>
             <input id="expense-amount" ref={amountInput} type="text" inputMode="decimal"
               autoComplete="off" enterKeyHint="done" placeholder="0.00" maxLength={9}
-              value={amount} onChange={(event) => setAmount(event.target.value)} />
+              value={amount} disabled={working} onChange={(event) => setAmount(event.target.value)} />
           </div>
           {amount.trim() && !cents && <p className="field-error">请输入 0.01 到 999,999.99 之间的金额，最多两位小数。</p>}
-          <fieldset className="category-field">
+          <fieldset className="category-field" disabled={working}>
             <legend>分类</legend>
             <div className="category-options">
               {categories.map((item) => (
@@ -284,15 +354,16 @@ function App() {
             </div>
           </fieldset>
           {storageError && <p className="field-error" role="alert">{storageError}</p>}
-          <button type="submit" className="primary-button save-button" disabled={!cents || !category}>保存消费</button>
+          <button type="submit" className="primary-button save-button" disabled={working || !cents || !category}>{working ? '正在保存…' : '保存消费'}</button>
         </form>
       </dialog>
 
-      <dialog className="sheet detail-sheet" ref={detailDialog} aria-labelledby="detail-title">
+      <dialog className="sheet detail-sheet" ref={detailDialog} aria-labelledby="detail-title"
+        onCancel={(event) => { if (working) event.preventDefault() }}>
         <div className="sheet-content">
           <div className="sheet-heading">
             <h2 id="detail-title">消费详情</h2>
-            <button className="close-button" type="button" aria-label="关闭详情" onClick={() => detailDialog.current.close()}>×</button>
+            <button className="close-button" type="button" aria-label="关闭详情" disabled={working} onClick={() => detailDialog.current.close()}>×</button>
           </div>
           {detail ? (
             <div className="detail-content">
@@ -303,7 +374,7 @@ function App() {
               <p className="detail-amount">¥{formatMoney(detail.cents)}</p>
               <time dateTime={detail.date}>{dateFormat.format(parseDate(detail.date))}</time>
               {storageError && <p className="field-error" role="alert">{storageError}</p>}
-              <button className="delete-button" type="button" onClick={deleteExpense}>删除消费</button>
+              <button className="delete-button" type="button" disabled={working} onClick={deleteExpense}>{working ? '正在删除…' : '删除消费'}</button>
             </div>
           ) : <p>这笔消费已删除。</p>}
         </div>
